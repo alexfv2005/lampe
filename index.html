@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Lampe">
+<meta name="theme-color" content="#000000">
+<title>Lampe</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: #000; color: #ff3b2b; }
+  main {
+    position: relative;
+    max-width: 480px; min-height: 100vh; min-height: 100dvh; margin: 0 auto;
+    display: flex; flex-direction: column; justify-content: center; gap: 36px;
+    padding: max(48px, env(safe-area-inset-top)) 0 max(48px, env(safe-area-inset-bottom));
+  }
+  #titel { position: absolute; right: 16px; bottom: max(16px, env(safe-area-inset-bottom)); margin: 0; }
+  #titel svg { display: block; height: 16px; fill: currentColor; overflow: visible; }
+  #lampe { position: relative; }
+  canvas { display: block; width: 100%; aspect-ratio: 4 / 1; background: #120605; }
+  /* unsichtbar über der Matrix: was man tippt, erscheint als LEDs */
+  textarea {
+    position: absolute; inset: -12px 0; width: 100%; height: calc(100% + 24px);
+    opacity: 0; border: 0; padding: 0; resize: none; font-size: 24px; cursor: text;
+  }
+  button { border: 0; border-radius: 0; padding: 0; background: none; color: inherit; cursor: pointer; touch-action: manipulation; }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+  button svg { display: block; margin: auto; fill: currentColor; overflow: visible; }
+  #emojis { display: grid; grid-template-columns: repeat(6, 1fr); row-gap: 8px; padding: 0 8px; }
+  #emojis button { height: 62px; }
+  #emojis svg { width: 36px; height: 36px; }
+  #emojis button:active { background: #ff3b2b; color: #000; }
+  #aktionen { display: flex; }
+  #senden { flex: 1; height: 72px; background: #ff3b2b; color: #000; }
+  #senden svg { height: 26px; max-width: 86%; }
+  #senden:disabled { background: #2b1210; color: #ff3b2b; cursor: default; }
+  .nurvorlesen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+</style>
+</head>
+<body>
+<main>
+  <p class="nurvorlesen" id="status" role="status"></p>
+  <div id="lampe">
+    <canvas id="matrix" aria-hidden="true"></canvas>
+    <textarea id="text" aria-label="Nachricht" enterkeyhint="send" autocomplete="off"></textarea>
+  </div>
+  <div id="emojis"></div>
+  <div id="aktionen">
+    <button id="senden" type="button" disabled></button>
+  </div>
+  <p id="titel"></p>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+// ---- Einstellungen, hier kannst du alles anpassen ----
+const BROKER = "wss://broker.hivemq.com:8884/mqtt";
+const LAMPEN = {
+  anna: { name: "Anna", topic: "anna-lampe-7k3x9q/text" },
+  alex: { name: "Alex", topic: "alex-lampe-7k3x9q/text" }
+};
+const MAX_BYTES = 100; // gleiche Grenze wie im ESP32-Code
+
+// Gleiche Pixelmuster wie im ESP32-Code: eine Zahl pro Spalte, unterstes Bit = oben
+const EMOJIS = {
+  "❤️": [0x0E,0x1F,0x3F,0x7E,0x7E,0x3F,0x1F,0x0E],
+  "🏠": [0x08,0x7C,0x7E,0x1F,0x1F,0x7E,0x7C,0x08],
+  "🎵": [0x60,0x60,0x7F,0x05,0x05,0x65,0x65,0x7F],
+  "♾️": [0x18,0x24,0x24,0x18,0x18,0x24,0x24,0x18],
+  "👻": [0xFC,0x7E,0xF3,0x7F,0x7F,0xF3,0x7E,0xFC],
+  "🌙": [0x3C,0x7E,0xFF,0xC3,0x81,0x81],
+  "🐱": [0x3F,0x76,0xFC,0xDC,0xDC,0xFC,0x76,0x3F],
+  "✉️": [0x7E,0x46,0x4A,0x52,0x52,0x4A,0x46,0x7E],
+  "☕": [0x78,0xF8,0xFB,0xF8,0xFB,0x78,0x50,0x70],
+  "🦋": [0x47,0xEF,0x7E,0x3C,0x3C,0x7E,0xEF,0x47],
+  "🍄": [0x0C,0x0E,0xFB,0x9D,0x9D,0xFB,0x0E,0x0C],
+  "🐟": [0x08,0x1C,0x3A,0x3E,0x3E,0x3E,0x1C,0x3E]
+};
+const UMLAUTE = {
+  "ä": [0x20,0x55,0x54,0x55,0x78], "ö": [0x38,0x45,0x44,0x45,0x38], "ü": [0x3C,0x41,0x40,0x21,0x7C],
+  "Ä": [0x79,0x14,0x12,0x14,0x79], "Ö": [0x3D,0x42,0x42,0x42,0x3D], "Ü": [0x3D,0x40,0x40,0x40,0x3D],
+  "ß": [0x7E,0x01,0x49,0x49,0x36]
+};
+// Schrift aus der Bibliothek MD_MAX72XX (majicDesigns), Zeichen 32 bis 126
+const SCHRIFT = [[0,0],[95],[7,0,7],[20,127,20,127,20],[68,74,255,74,50],[99,19,8,100,99],[54,73,73,54,72],[7],[62,65,65],[65,65,62],[8,42,28,42,8],[8,8,62,8,8],[96,224],[8,8,8,8],[96,96],[96,16,8,4,3],[62,81,73,69,62],[4,2,127],[113,73,73,73,70],[65,73,73,73,54],[15,8,8,8,127],[79,73,73,73,49],[62,73,73,73,48],[3,1,1,1,127],[54,73,73,73,54],[6,73,73,73,62],[108,108],[108,236],[8,20,34],[20,20,20,20],[34,20,8],[1,89,9,9,6],[62,65,93,89,78],[126,9,9,9,126],[127,73,73,73,54],[62,65,65,65,65],[127,65,65,65,62],[127,73,73,73,65],[127,9,9,9,1],[62,65,65,73,121],[127,8,8,8,127],[65,127,65],[48,65,65,65,63],[127,8,20,34,65],[127,64,64,64,64],[127,2,12,2,127],[127,4,8,16,127],[62,65,65,65,62],[127,9,9,9,6],[62,65,65,97,126],[127,9,25,41,70],[70,73,73,73,49],[1,1,127,1,1],[63,64,64,64,63],[31,32,64,32,31],[63,64,56,64,63],[99,20,8,20,99],[3,4,120,4,3],[97,81,73,69,67],[127,65,65],[3,4,8,16,96],[65,65,127],[4,2,1,2,4],[128,128,128,128],[1,2,4],[56,68,68,124],[127,68,68,56],[56,68,68,68],[56,68,68,127],[56,84,84,88],[4,126,5,1],[24,164,164,124],[127,4,4,120],[125],[132,133,124],[127,16,40,68],[127],[124,4,120,4,120],[124,4,4,120],[56,68,68,56],[252,36,36,24],[24,36,36,252],[124,4,4,8],[88,84,84,52],[4,127,4],[60,64,64,124],[28,32,64,124],[60,64,48,64,60],[108,16,16,108],[28,160,160,124],[100,84,84,76],[8,54,65,65],[127],[65,65,54,8],[2,1,2,1]];
+// ------------------------------------------------------
+
+const $ = id => document.getElementById(id);
+const lampe = LAMPEN[new URLSearchParams(location.search).get("an")] || LAMPEN.anna;
+
+const ohneVS = s => s.replace(/\uFE0F/g, "");
+const muster = new Map(Object.entries(UMLAUTE));
+for (const [e, m] of Object.entries(EMOJIS)) muster.set(ohneVS(e), m);
+SCHRIFT.forEach((m, i) => muster.set(String.fromCharCode(32 + i), m));
+
+// Handys tippen gern typografische Zeichen, die die Matrix nicht kennt
+const ersetzen = s => s.normalize("NFC").replace(/[‘’‚]/g, "'").replace(/[“”„]/g, '"')
+  .replace(/[–—]/g, "-").replace(/…/g, "...").replace(/\s/g, " ");
+const nachricht = () => ersetzen(feld.value).replace(/ +/g, " ").trim();
+
+function inSpalten(s) {
+  const sp = [];
+  for (const z of ohneVS(ersetzen(s))) if (muster.has(z)) sp.push(...muster.get(z), 0);
+  return sp;
+}
+function alsSvg(sp) {
+  let p = "";
+  sp.forEach((v, x) => { for (let y = 0; y < 8; y++) if (v >> y & 1) p += `<circle cx="${x + .5}" cy="${y + .5}" r=".43"/>`; });
+  return `<svg viewBox="0 0 ${sp.length} 8" aria-hidden="true">${p}</svg>`;
+}
+
+const signatur = inSpalten("für " + lampe.name);
+signatur.pop();
+$("titel").innerHTML = alsSvg(signatur) + `<span class="nurvorlesen">für ${lampe.name}</span>`;
+
+// ---- Matrix ----
+const feld = $("text"), cv = $("matrix"), cx = cv.getContext("2d");
+const ruhig = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let spalten = [], pos = 0, cursor = -1, warteBis = 0, letzter = 0, blitzBis = 0;
+let ruhetext = ""; // nach dem Senden läuft hier die letzte Nachricht
+const mitte = () => Math.max(0, Math.floor((32 - spalten.length) / 2));
+
+function neuZeigen() {
+  const tippt = document.activeElement === feld || !(feld.value || ruhetext);
+  spalten = inSpalten(feld.value || (tippt ? "" : ruhetext));
+  if (tippt) {
+    cursor = inSpalten(feld.value.slice(0, feld.selectionStart)).length;
+    pos = cursor > 31 ? 31 - cursor : 0;
+  } else {
+    cursor = -1;
+    spalten.pop();
+    pos = mitte();
+    warteBis = performance.now() + 1200;
+  }
+  malen();
+}
+
+function malen() {
+  const b = Math.round(cv.clientWidth * (devicePixelRatio || 1));
+  if (!b) return;
+  if (cv.width !== b) { cv.width = b; cv.height = Math.round(b / 4); }
+  const g = b / 32, t = performance.now();
+  const blitz = t < blitzBis; // kurz alle LEDs an, wenn gesendet
+  const strich = cursor >= 0 && (ruhig || t % 1000 < 550) ? cursor + pos : -1;
+  cx.clearRect(0, 0, cv.width, cv.height);
+  for (const an of [false, true]) {
+    cx.beginPath();
+    for (let x = 0; x < 32; x++) for (let y = 0; y < 8; y++) {
+      const hell = blitz || x === strich || !!((spalten[x - pos] || 0) >> y & 1);
+      if (hell !== an) continue;
+      cx.moveTo((x + .88) * g, (y + .5) * g);
+      cx.arc((x + .5) * g, (y + .5) * g, g * .38, 0, 7);
+    }
+    cx.fillStyle = an ? "#ff3b2b" : "#2b1210";
+    cx.fill();
+  }
+}
+
+function lauf(t) {
+  requestAnimationFrame(lauf);
+  if (t - letzter < 50) return;
+  letzter = t;
+  if (cursor < 0 && t > warteBis && !ruhig && spalten.length) {
+    if (--pos < -spalten.length) pos = 32;
+    if (spalten.length <= 32 && pos === mitte()) warteBis = t + 1000;
+  }
+  malen();
+}
+
+// ---- Knöpfe ----
+let verbunden = false, laeuft = false, meldung = "", beschriftet = "";
+
+function pruefen() {
+  const s = nachricht();
+  const lesbar = [...ohneVS(s)].some(z => z !== " " && muster.has(z));
+  const zuLang = new TextEncoder().encode(s).length > MAX_BYTES;
+  const wort = meldung || (!window.mqtt ? "Kein Netz" : !verbunden ? "Verbinde..." : laeuft ? "..." : zuLang ? "Zu lang" : "Senden");
+  if (wort !== beschriftet) {
+    beschriftet = wort;
+    const sp = inSpalten(wort); sp.pop();
+    $("senden").innerHTML = alsSvg(sp);
+    $("senden").setAttribute("aria-label", wort);
+    if (wort !== "...") $("status").textContent = wort;
+  }
+  $("senden").disabled = !verbunden || laeuft || zuLang || !lesbar;
+}
+function aendern() { meldung = ""; pruefen(); neuZeigen(); }
+
+function einfuegen(e) {
+  feld.setRangeText(e, feld.selectionStart, feld.selectionEnd, "end");
+  aendern();
+}
+// Tastatur offen lassen, wenn man einen Knopf antippt
+$("emojis").onmousedown = e => e.preventDefault();
+
+for (const [e, m] of Object.entries(EMOJIS)) {
+  const b = document.createElement("button"), rand = Array((8 - m.length) / 2).fill(0);
+  b.type = "button";
+  b.setAttribute("aria-label", e + " einfügen");
+  b.innerHTML = alsSvg([...rand, ...m, ...rand]);
+  b.onclick = () => einfuegen(e);
+  $("emojis").append(b);
+}
+
+feld.oninput = aendern;
+feld.onfocus = feld.onblur = neuZeigen;
+document.addEventListener("selectionchange", () => { if (document.activeElement === feld) neuZeigen(); });
+feld.onkeydown = e => {
+  if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); if (!$("senden").disabled) senden(); }
+};
+addEventListener("resize", malen);
+
+// ---- Verbindung ----
+let client;
+if (window.mqtt) {
+  client = mqtt.connect(BROKER, { reconnectPeriod: 3000, queueQoSZero: false });
+  client.on("connect", () => { verbunden = true; pruefen(); });
+  client.on("close", () => { verbunden = false; pruefen(); });
+}
+
+function senden() {
+  const s = nachricht();
+  laeuft = true; pruefen();
+  client.publish(lampe.topic, s, { qos: 1 }, fehler => {
+    laeuft = false;
+    if (fehler) meldung = "Nochmal";
+    else {
+      meldung = "Ist raus";
+      setTimeout(() => { if (meldung === "Ist raus") { meldung = ""; pruefen(); } }, 1800);
+      if (nachricht() === s) { feld.value = ""; feld.blur(); }
+      ruhetext = s;
+      blitzBis = performance.now() + 250;
+    }
+    pruefen(); neuZeigen();
+  });
+}
+$("senden").onclick = senden;
+
+pruefen(); neuZeigen();
+requestAnimationFrame(lauf);
+</script>
+</body>
+</html>
